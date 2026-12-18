@@ -215,3 +215,8 @@ dialog.camara { max-width: none; max-height: none; width: 100%; height: 100dvh; 
 .fantasma { position: fixed; left: 0; top: 0; z-index: 50; pointer-events: none; border-radius: 10px; box-shadow: 0 14px 30px rgb(26 29 74 / .35); opacity: .95; }
 .carton.fuera { margin-bottom: 8px; }
 .enlace.peligro { color: #b3123a; justify-self: center; }
+
+/* Respaldo */
+.avance { width: 100%; height: 12px; accent-color: var(--tinta); }
+.partes { display: grid; gap: 10px; }
+a.boton { text-decoration: none; }

@@ -1,4 +1,5 @@
 import { API } from "./config.js";
+import { Zip } from "./zip.js";
 import { fotosDe, ranking, puntosPosibles, enCarton, DIFICULTAD } from "./logica.js";
 
 const CADA_MS = 5000;
@@ -958,7 +959,98 @@ function vistaResumen(tabla) {
     h("h2", { class: "seccion primera" }, "Cada uno"),
     ...todas.map((e) => h("button", { class: "persona", onclick: () => abrir(() => hojaJugador(e.j.id)), "aria-label": `Ver el resumen de ${e.j.nombre}` },
       h("span", { class: "persona-nombre" }, e.j.nombre, h("span", { class: "ver" }, "Ver su viaje →")), cifras(e))),
+    soyAdmin() && h("button", { class: "boton claro", onclick: abrirRespaldo }, "⬇️ Descargar todo el viaje"),
   ];
+}
+
+/* ---------- Respaldo: todo el viaje en un .zip (admin) ---------- */
+
+const MAX_PARTE = 400e6; // sobre esto se corta en partes, para no ahogar la memoria del teléfono
+
+function abrirRespaldo() {
+  let hecho = null; // se arma una vez: redibujar cortaría la descarga
+  abrir(() => hecho ? null : (hecho = hojaRespaldo()));
+}
+
+function hojaRespaldo() {
+  const texto = h("p", {}, "Junta todas las fotos, videos y audios en un .zip, ordenados en carpetas: Retos, Momentos y Recuerdos. Cada archivo lleva la fecha, la hora y quién lo subió.");
+  const barra = h("progress", { class: "avance", max: 1, value: 0, hidden: true });
+  const listos = h("div", { class: "partes" });
+  const nota = h("p", { class: "nota" }, "Con muchos videos puede pesar harto: mejor con wifi y con esta hoja abierta hasta que termine. Si pasa de 400 MB, se divide en partes.");
+  const boton = h("button", { class: "boton", onclick: empezar }, "Preparar la descarga");
+
+  const enlace = (blob, nombre) => h("a", { class: "boton", href: URL.createObjectURL(blob), download: nombre },
+    `⬇️ Guardar ${nombre} (${blob.size < 1e6 ? "menos de 1" : Math.round(blob.size / 1e6)} MB)`);
+
+  async function empezar() {
+    boton.disabled = true;
+    boton.textContent = "Buscando los archivos…";
+    let archivos;
+    try {
+      ({ archivos } = await api("POST", "respaldo", { jugador: sesion.jugador.id }));
+    } catch (e) {
+      texto.textContent = e.message;
+      boton.disabled = false;
+      boton.textContent = "Intentar de nuevo";
+      return;
+    }
+    if (!archivos.length) {
+      texto.textContent = "Todavía no hay nada subido.";
+      boton.hidden = true;
+      return;
+    }
+    barra.hidden = false;
+    barra.max = archivos.length;
+    const fallidos = [];
+    let zip = new Zip();
+    let parte = 1;
+    let hechos = 0;
+    const cerrar = (ultima) => {
+      const nombre = `bingo-con-los-panas${parte > 1 || !ultima ? `-parte-${parte}` : ""}.zip`;
+      listos.append(enlace(zip.blob(), nombre));
+      parte++;
+      zip = new Zip();
+    };
+    // Se bajan de a 3 a la vez, pero se agregan al .zip de a uno (el orden de los bytes importa).
+    let cola = Promise.resolve();
+    const sumar = (ruta, blob, fecha) => (cola = cola.then(async () => {
+      await zip.agregar(ruta, blob, fecha);
+      if (zip.tamano > MAX_PARTE) cerrar(false);
+    }));
+    let siguiente = 0;
+    const trabajador = async () => {
+      while (siguiente < archivos.length) {
+        const a = archivos[siguiente++];
+        try {
+          const r = await fetch(a.url);
+          if (!r.ok) throw new Error(r.status);
+          await sumar(a.ruta, await r.blob(), a.creada);
+        } catch {
+          fallidos.push(a.ruta);
+        }
+        barra.value = ++hechos;
+        boton.textContent = `Bajando ${hechos} de ${archivos.length}…`;
+      }
+    };
+    await Promise.all([trabajador(), trabajador(), trabajador()]);
+    await cola;
+    const leeme = [
+      `Bingo con los panas: respaldo del ${new Date().toLocaleString("es-CL")}`,
+      `${archivos.length - fallidos.length} archivos.`, "",
+      ...archivos.filter((a) => !fallidos.includes(a.ruta)).map((a) => (a.texto ? `${a.ruta}  —  "${a.texto}"` : a.ruta)),
+      ...(fallidos.length ? ["", "No se pudieron bajar:", ...fallidos] : []),
+    ].join("\n");
+    await zip.agregar("LEEME.txt", new Blob([leeme], { type: "text/plain" }));
+    cerrar(true);
+    barra.hidden = true;
+    boton.hidden = true;
+    texto.textContent = fallidos.length
+      ? `Listo, pero ${fallidos.length} ${fallidos.length === 1 ? "archivo no se pudo bajar" : "archivos no se pudieron bajar"} (están anotados en LEEME.txt). Toca para guardar:`
+      : `Listo: ${archivos.length} archivos. Toca para guardar${parte > 2 ? " cada parte" : ""}:`;
+    nota.textContent = "En iPhone queda en la app Archivos (Descargas). En Android, en Descargas.";
+  }
+
+  return h("div", { class: "hoja" }, encabezado("Descargar todo el viaje"), texto, barra, listos, boton, nota);
 }
 
 /* ---------- Recuerdos: foto, video o audio para el timeline ---------- */

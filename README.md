@@ -13,6 +13,7 @@ Un bingo de retos para un viaje con amigos, con Momentos sorpresa al estilo BeRe
 - **Modo admin** para editar el cartón desde el teléfono:
   - Cambiar retos, dificultad, cuántas fotos pide cada uno, el tamaño del cartón y el bonus por línea.
   - Arrastrar casillas para cambiarlas de lugar, y agregar o eliminar retos.
+  - Descargar todo el viaje (fotos, videos y audios) en un .zip ordenado en carpetas.
 
 ## Cómo está hecho
 

@@ -349,3 +349,27 @@ test("completar un reto avisa al resto, y cerrar una línea manda un aviso disti
   assert.match(avisos[0].tag, /^linea-/);
   assert.match(avisos[0].cuerpo, /5 puntos/);
 });
+
+test("el respaldo es solo del admin y trae cada archivo con un nombre ordenado", async () => {
+  const api = await cliente();
+  const [tomas, b] = [await entrar(api, "Tomás"), await entrar(api, "B/C")];
+  assert.equal((await api("POST", "respaldo", { jugador: b })).status, 403);
+  await api.store.guardarReto({ id: SUNRISE, titulo: "Foto: sunrise?", detalle: "", fotos: 1 });
+  const f1 = randomUUID();
+  await subir(api, b, SUNRISE, f1);
+  await subir(api, b, BAILE);
+  const { momento } = await admin(api, "lanzar");
+  await api("POST", `mfoto?id=${randomUUID()}&jugador=${tomas}&momento=${momento}`, JPG);
+  const x = randomUUID();
+  await api("POST", "subida", { id: x, jugador: tomas, mime: "video/quicktime" });
+  await api.store.guardarArchivo(`${x}.mov`, new Uint8Array([1]));
+  await api("POST", "extra", { id: x, jugador: tomas, mime: "video/quicktime", texto: "el / asado" });
+  const { archivos } = await api("POST", "respaldo", { jugador: tomas });
+  assert.equal(archivos.length, 4);
+  const rutas = archivos.map((a) => a.ruta);
+  assert.match(rutas[0], /^Retos\/01 Foto sunrise\/\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d B C\.jpg$/);
+  assert.ok(rutas.some((r) => /^Retos\/03 baile\//.test(r)));
+  assert.ok(rutas.some((r) => /^Momentos\/[^/]+\/Tomás\.jpg$/.test(r)));
+  assert.ok(rutas.some((r) => /^Recuerdos\/.* Tomás - el asado\.mov$/.test(r)));
+  assert.equal(archivos[0].url, `/fotos/${f1}.jpg`);
+});

@@ -28,6 +28,15 @@ const MEDIOS = {
   "audio/mp4": ["audio", "m4a"], "audio/x-m4a": ["audio", "m4a"], "audio/aac": ["audio", "aac"], "audio/mpeg": ["audio", "mp3"],
   "audio/webm": ["audio", "weba"], "audio/ogg": ["audio", "ogg"], "audio/wav": ["audio", "wav"], "audio/x-wav": ["audio", "wav"],
 };
+// Para los nombres de archivo del respaldo: sin caracteres que los sistemas no aceptan, y con hora de Chile.
+const limpio = (t) => String(t ?? "").replace(/[\\/:*?"<>|\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+const horaChile = (iso) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}.${p.minute}.${p.second}`;
+};
 const idReto = () => `r${crypto.randomUUID().slice(0, 8)}`;
 const medioDe = (mime) => MEDIOS[String(mime ?? "").split(";")[0].trim().toLowerCase()];
 
@@ -333,6 +342,50 @@ export async function manejar(req, store, {
       // Si estaba en el cartón, su lugar queda por definir (no se corre el resto, para no desarmar las líneas).
       if (pos < (cfg.lado ?? 4) ** 2) await store.crearReto({ id: idReto(), orden: retos[pos].orden });
       return json({ ok: true });
+    }
+
+    // Respaldo (solo admin): todos los archivos del viaje con un nombre ordenado y un enlace para bajarlos.
+    if (ruta === "POST respaldo") {
+      const body = leerJson();
+      if (!(await esAdmin(body?.jugador))) return error(403, "Solo el admin puede descargar todo.");
+      const [retos, jugadores, fotos, momentos, momentoFotos, extras] = await Promise.all([
+        store.retos(), store.jugadores(), store.fotos(), store.momentos(), store.momentoFotos(), store.extras(),
+      ]);
+      const quien = (id) => limpio(jugadores.find((j) => j.id === id)?.nombre ?? "alguien");
+      const archivos = [];
+      for (const f of fotos) {
+        const i = retos.findIndex((r) => r.id === f.reto);
+        const carpeta = `${String(i + 1).padStart(2, "0")} ${limpio(retos[i]?.titulo) || "Reto"}`;
+        archivos.push({ id: f.id, ruta: `Retos/${carpeta}/${horaChile(f.creada)} ${quien(f.jugador)}.jpg`, creada: f.creada });
+      }
+      for (const f of momentoFotos) {
+        const m = momentos.find((x) => x.id === f.momento);
+        archivos.push({ id: f.id, ruta: `Momentos/${horaChile(m?.inicio ?? f.creada)}/${quien(f.jugador)}.jpg`, creada: f.creada });
+      }
+      for (const x of extras) {
+        const texto = limpio(x.texto);
+        archivos.push({
+          id: x.id, archivo: x.archivo, texto: x.texto, creada: x.creada,
+          ruta: `Recuerdos/${horaChile(x.creada)} ${quien(x.jugador)}${texto ? ` - ${texto}` : ""}.${x.archivo.split(".").pop()}`,
+        });
+      }
+      // Enlaces firmados por tandas (24 h), cada uno desde su bucket.
+      const urls = {};
+      const deFotos = archivos.filter((a) => !a.archivo).map((a) => a.id);
+      const deExtras = archivos.filter((a) => a.archivo).map((a) => a.archivo);
+      for (let i = 0; i < deFotos.length; i += 200) Object.assign(urls, await store.urls(deFotos.slice(i, i + 200)));
+      for (let i = 0; i < deExtras.length; i += 200) Object.assign(urls, await store.urlsExtras(deExtras.slice(i, i + 200)));
+      const usadas = new Set();
+      return json({
+        archivos: archivos.flatMap((a) => {
+          const url = urls[a.archivo ?? a.id];
+          if (!url) return [];
+          let ruta = a.ruta; // dos fotos en el mismo segundo no se pisan
+          for (let n = 2; usadas.has(ruta); n++) ruta = a.ruta.replace(/(\.\w+)$/, ` (${n})$1`);
+          usadas.add(ruta);
+          return [{ ruta, url, creada: a.creada, texto: a.texto ?? "" }];
+        }),
+      });
     }
 
     // Recuerdo en dos pasos: "subida" entrega una URL firmada para subir el archivo directo al
