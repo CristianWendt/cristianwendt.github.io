@@ -770,6 +770,7 @@ const restante = (fin) => {
 function vistaMomentos(yo) {
   const activo = momentoActivo();
   const nodos = activo ? [tarjetaActivo(activo, yo), tarjetaAvisos()] : [tarjetaAvisos()];
+  if (soyAdmin()) nodos.push(tarjetaAgenda(activo));
   if (errorSubida && !vista) nodos.push(h("p", { class: "error", role: "alert" }, errorSubida));
   nodos.push(h("div", { class: "seccion-fila" }, h("h2", { class: "seccion" }, "Timeline"),
     h("button", { class: "agregar", onclick: abrirRecuerdo }, "＋ Recuerdo")));
@@ -1190,6 +1191,91 @@ function abrirRecuerdo() {
   $recuerdo.replaceChildren(cuerpo);
   elegirTipo();
   $recuerdo.showModal();
+}
+
+/* ---------- Horario de los momentos (admin) ---------- */
+
+const aHora = (min) => `${String(Math.floor(min / 60) % 24).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+const aMinutos = (hhmm) => { const [hh, mm] = hhmm.split(":").map(Number); return hh * 60 + mm; };
+const fmtFecha = (f) => new Date(`${f}T12:00:00`).toLocaleDateString("es-CL", { day: "numeric", month: "short" });
+
+function resumenAgenda() {
+  const a = estado.agenda;
+  if (!a?.desde) return "Apagados. Pon las fechas del viaje para que empiecen solos.";
+  const dias = a.desde === a.hasta ? `El ${fmtFecha(a.desde)}` : `Del ${fmtFecha(a.desde)} al ${fmtFecha(a.hasta)}`;
+  return `${dias} · ${a.por_dia} al día entre las ${aHora(a.hora_inicio)} y las ${aHora(a.hora_fin)} · ${estado.ventana} min para responder.`;
+}
+
+function tarjetaAgenda(activo) {
+  return h("section", { class: "agenda" },
+    h("h3", {}, "⚙️ Momentos automáticos"),
+    h("p", { class: "nota" }, resumenAgenda()),
+    h("div", { class: "agenda-botones" },
+      h("button", { class: "boton claro", onclick: editarAgenda }, "Ajustar"),
+      h("button", { class: "boton", disabled: !!activo, onclick: lanzarMomento }, activo ? "Hay uno abierto" : "📸 Lanzar uno ahora")));
+}
+
+async function lanzarMomento() {
+  if (!confirm("¿Lanzar un momento ahora? A todos les llega el aviso al tiro.")) return;
+  try {
+    await api("POST", "momento", { jugador: sesion.jugador.id });
+    await actualizar();
+  } catch (e) {
+    avisar(e.message);
+  }
+}
+
+function editarAgenda() {
+  let hecho = null;
+  abrir(() => hecho ? null : (hecho = formAgenda()));
+}
+
+function formAgenda() {
+  const a = estado.agenda ?? {};
+  const error = h("p", { class: "error", role: "alert" });
+  const boton = h("button", { class: "boton" }, "Guardar");
+  const guardar = async (cambios) => {
+    boton.disabled = true;
+    error.textContent = "";
+    try {
+      await api("POST", "agenda", { jugador: sesion.jugador.id, ...cambios });
+      await actualizar();
+      avisar("Momentos actualizados");
+      $hoja.close();
+    } catch (err) {
+      error.textContent = err.message;
+      boton.disabled = false;
+    }
+  };
+  const leerForm = (f) => {
+    const inicio = aMinutos(f.get("inicio"));
+    let fin = aMinutos(f.get("fin"));
+    if (fin <= inicio) fin += 1440; // termina al día siguiente (madrugada)
+    return {
+      desde: f.get("desde"), hasta: f.get("hasta"), por_dia: Number(f.get("por_dia")),
+      hora_inicio: inicio, hora_fin: fin, ventana: Number(f.get("ventana")),
+    };
+  };
+  const opciones = (valores, actual, texto) => valores.map((v) => h("option", { value: v, selected: v === actual }, texto(v)));
+  return h("form", { class: "hoja formulario", onsubmit: (e) => { e.preventDefault(); guardar(leerForm(new FormData(e.target))); } },
+    encabezado("Momentos automáticos"),
+    h("p", { class: "nota" }, "Sonarán a horas sorpresa dentro del horario, con al menos un rato entre uno y otro. Si cambias algo hoy, los que faltan de hoy se vuelven a sortear."),
+    h("div", { class: "dos" },
+      h("label", {}, "Primer día", h("input", { type: "date", name: "desde", value: a.desde ?? "" })),
+      h("label", {}, "Último día", h("input", { type: "date", name: "hasta", value: a.hasta ?? "" }))),
+    h("label", {}, "Momentos por día", h("select", { name: "por_dia" },
+      opciones([1, 2, 3, 4, 5, 6, 8, 10, 12], a.por_dia ?? 4, (n) => (n === 1 ? "1 al día" : `${n} al día`)))),
+    h("div", { class: "dos" },
+      h("label", {}, "Desde las", h("input", { type: "time", name: "inicio", value: aHora(a.hora_inicio ?? 660), required: true })),
+      h("label", {}, "Hasta las", h("input", { type: "time", name: "fin", value: aHora(a.hora_fin ?? 1560), required: true }))),
+    h("p", { class: "nota" }, "Si “hasta” es más temprano que “desde”, es de madrugada del día siguiente (máximo hasta las 4:00)."),
+    h("label", {}, "Tiempo para sacar la foto", h("select", { name: "ventana" },
+      opciones([1, 2, 3, 5, 10, 15, 20, 30, 45, 60], estado.ventana ?? 5, (n) => (n === 1 ? "1 minuto" : `${n} minutos`)))),
+    error, boton,
+    a.desde && h("button", { type: "button", class: "enlace peligro", onclick: () => {
+      const f = leerForm(new FormData(boton.form));
+      guardar({ ...f, desde: "", hasta: "" });
+    } }, "Apagar los automáticos"));
 }
 
 /* ---------- Avisos push ---------- */

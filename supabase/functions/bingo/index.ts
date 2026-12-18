@@ -23,7 +23,7 @@ const store = {
   borrarReto: async (id: string) => ok(await db.from("bingo_retos").delete().eq("id", id)),
   ordenarRetos: async (ids: string[]) =>
     ok(await db.from("bingo_retos").upsert(ids.map((id, orden) => ({ id, orden })), { onConflict: "id" })),
-  guardarConfig: async (c: Record<string, number>) => ok(await db.from("bingo_config").update(c).eq("unica", true)),
+  guardarConfig: async (c: Record<string, number | string | null>) => ok(await db.from("bingo_config").update(c).eq("unica", true)),
   guardarReto: async ({ id, ...r }: { id: string; titulo: string; detalle: string; fotos: number; dificultad: number }) =>
     ok(await db.from("bingo_retos").update(r).eq("id", id)),
 
@@ -53,6 +53,7 @@ const store = {
   },
 
   momentos: async () => ok(await db.from("bingo_momentos").select("id, inicio, jornada, avisado").order("inicio")),
+  borrarMomento: async (id: string) => ok(await db.from("bingo_momentos").delete().eq("id", id)),
   crearMomento: async (m: { id: string; inicio: string; jornada: string | null }) =>
     ok(await db.from("bingo_momentos").insert(m)),
   reclamarAviso: async (id: string) =>

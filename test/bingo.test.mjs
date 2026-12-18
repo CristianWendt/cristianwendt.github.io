@@ -373,3 +373,44 @@ test("el respaldo es solo del admin y trae cada archivo con un nombre ordenado",
   assert.ok(rutas.some((r) => /^Recuerdos\/.* Tomás - el asado\.mov$/.test(r)));
   assert.equal(archivos[0].url, `/fotos/${f1}.jpg`);
 });
+
+test("el admin cambia el horario de los momentos y hoy se vuelve a sortear", async () => {
+  const api = await cliente({ desde: "2026-12-20", hasta: "2026-12-22" });
+  const [tomas, b] = [await entrar(api, "Tomás"), await entrar(api, "B")];
+  const opciones = { ahora: new Date("2026-12-20T15:00:00Z") }; // 12:00 en Chile
+  await admin(api, "tick", opciones); // arma el día con la regla vieja (4 entre 11:00 y 02:00)
+  const avisado = (await api.store.momentos()).find((m) => new Date(m.inicio) > new Date("2026-12-20T15:00:00Z"));
+  await api.store.reclamarAviso(avisado.id); // simula que uno ya sonó
+  const agenda = (cambios, jugador = tomas) =>
+    api("POST", "agenda", { jugador, desde: "2026-12-20", hasta: "2026-12-22", por_dia: 3, hora_inicio: 13 * 60, hora_fin: 22 * 60, ventana: 3, ...cambios }, "cabana 7", opciones);
+  assert.equal((await agenda({}, b)).status, 403);
+  assert.equal((await agenda({ hasta: "" })).status, 400);
+  assert.equal((await agenda({ desde: "2026-12-23" })).status, 400);
+  assert.equal((await agenda({ hora_inicio: 60 })).status, 400);
+  assert.equal((await agenda({ ventana: 0 })).status, 400);
+  assert.equal((await agenda({})).status, 200);
+  const e = await api("GET", "estado", undefined, "cabana 7", opciones);
+  assert.deepEqual(e.agenda, { desde: "2026-12-20", hasta: "2026-12-22", por_dia: 3, hora_inicio: 780, hora_fin: 1320 });
+  assert.equal(e.ventana, 3);
+  const hoy = (await api.store.momentos()).filter((m) => m.jornada === "2026-12-20");
+  assert.ok(hoy.some((m) => m.id === avisado.id)); // el que ya sonó se queda
+  const nuevos = hoy.filter((m) => !m.avisado);
+  assert.ok(nuevos.length <= 2); // 3 al día menos el que ya sonó
+  for (const m of nuevos) assert.ok(new Date(m.inicio) >= new Date("2026-12-20T16:00:00Z") && new Date(m.inicio) <= new Date("2026-12-21T01:00:00Z"));
+  // Apagar: sin fechas no quedan momentos pendientes de hoy.
+  assert.equal((await agenda({ desde: "", hasta: "" })).status, 200);
+  assert.equal((await api.store.momentos()).filter((m) => !m.avisado).length, 0);
+});
+
+test("el admin lanza un momento desde la app, pero no dos a la vez", async () => {
+  const api = await cliente();
+  const [tomas, b] = [await entrar(api, "Tomás"), await entrar(api, "B")];
+  await api("POST", "suscribir", { jugador: b, sub: sub() });
+  let enviados = 0;
+  const lanzar = (jugador) => api("POST", "momento", { jugador }, "cabana 7", { enviar: async () => enviados++ });
+  assert.equal((await lanzar(b)).status, 403);
+  assert.equal((await lanzar(tomas)).status, 200);
+  assert.equal(enviados, 1);
+  assert.equal((await lanzar(tomas)).status, 409);
+  assert.equal((await api("GET", "estado")).momentos.length, 1);
+});

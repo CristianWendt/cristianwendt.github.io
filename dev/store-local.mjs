@@ -43,6 +43,7 @@ export async function storeLocal(dir, config) {
     },
     borrarFoto: async (id) => { await quitar("fotos", (f) => f.id === id); await rm(join(dir, `${id}.jpg`), { force: true }); },
     momentos: async () => [...d.momentos].sort((a, b) => a.inicio.localeCompare(b.inicio)),
+    borrarMomento: (id) => quitar("momentos", (m) => m.id === id),
     crearMomento: (m) => agregar("momentos", { ...m, avisado: false }),
     reclamarAviso: async (id) => {
       const m = d.momentos.find((x) => x.id === id && !x.avisado);

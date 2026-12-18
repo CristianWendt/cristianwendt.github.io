@@ -133,6 +133,30 @@ async function celebrar(store, cfg, enviar, foto) {
   }, foto.jugador);
 }
 
+/**
+ * Tras cambiar el horario: los momentos de hoy que aún no se avisan se vuelven a sortear con la regla nueva
+ * (descontando los que ya sonaron). Los días que vienen se sortean solos cuando llegan.
+ */
+async function replanearHoy(store, cfg, ahora) {
+  const jornada = jornadaDe(ahora);
+  const hoy = (await store.momentos()).filter((m) => m.jornada === jornada);
+  for (const m of hoy.filter((x) => !x.avisado)) await store.borrarMomento(m.id);
+  if (!cfg.desde || !cfg.hasta || jornada < cfg.desde || jornada > cfg.hasta) return;
+  const quedan = cfg.por_dia - hoy.filter((x) => x.avisado).length;
+  const futuros = planear(jornada, cfg, ahora);
+  for (const inicio of futuros.slice(Math.max(0, futuros.length - quedan))) {
+    await store.crearMomento({ id: crypto.randomUUID(), inicio: inicio.toISOString(), jornada });
+  }
+}
+
+/** Lanza un momento ahora mismo y avisa a todos. */
+async function lanzarAhora(store, cfg, ahora, enviar) {
+  const id = crypto.randomUUID();
+  await store.crearMomento({ id, inicio: ahora.toISOString(), jornada: null });
+  await store.reclamarAviso(id);
+  return { momento: id, ...(await avisarTodos(store, cfg, enviar)) };
+}
+
 /** Corre cada minuto: arma los momentos del día y avisa los que tocan. */
 async function tick(store, cfg, ahora, enviar) {
   const jornada = jornadaDe(ahora);
@@ -173,10 +197,7 @@ export async function manejar(req, store, {
     if (ruta === "POST tick" || ruta === "POST lanzar") {
       if (!cfg.admin || req.headers.get("x-admin") !== cfg.admin) return error(401, "No autorizado.");
       if (ruta === "POST tick") return json({ avisos: await tick(store, cfg, ahora, enviar) });
-      const id = crypto.randomUUID();
-      await store.crearMomento({ id, inicio: ahora.toISOString(), jornada: null });
-      await store.reclamarAviso(id);
-      return json({ momento: id, ...(await avisarTodos(store, cfg, enviar)) });
+      return json(await lanzarAhora(store, cfg, ahora, enviar));
     }
 
     const codigo = decodeURIComponent(req.headers.get("x-codigo") ?? "");
@@ -196,7 +217,8 @@ export async function manejar(req, store, {
       return json({
         retos, jugadores, fotos, extras,
         momentos: pasados, momentoFotos: momentoFotos.filter((f) => visibles.has(f.momento)),
-        ventana: cfg.ventana, bonus: cfg.bonus_linea ?? 3, lado: cfg.lado ?? 4, vapid: cfg.vapid_publica, ahora: ahora.toISOString(),
+        ventana: cfg.ventana, bonus: cfg.bonus_linea ?? 3,
+        agenda: { desde: cfg.desde ?? null, hasta: cfg.hasta ?? null, por_dia: cfg.por_dia, hora_inicio: cfg.hora_inicio, hora_fin: cfg.hora_fin }, lado: cfg.lado ?? 4, vapid: cfg.vapid_publica, ahora: ahora.toISOString(),
       });
     }
 
@@ -386,6 +408,36 @@ export async function manejar(req, store, {
           return [{ ruta, url, creada: a.creada, texto: a.texto ?? "" }];
         }),
       });
+    }
+
+    // Momentos (solo admin): fechas del viaje, cuántos al día, horario y minutos para responder.
+    if (ruta === "POST agenda") {
+      const body = leerJson();
+      if (!(await esAdmin(body?.jugador))) return error(403, "Solo el admin puede cambiar los momentos.");
+      const fecha = (f) => (f === null || f === "" ? null : /^\d{4}-\d\d-\d\d$/.test(f) ? f : undefined);
+      const [desde, hasta] = [fecha(body.desde), fecha(body.hasta)];
+      const { por_dia, hora_inicio, hora_fin, ventana } = body;
+      const entero = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
+      if (desde === undefined || hasta === undefined || !desde !== !hasta) return error(400, "Pon las dos fechas del viaje, o ninguna para apagarlos.");
+      if (desde && desde > hasta) return error(400, "La fecha de inicio va antes que la de término.");
+      if (!entero(por_dia, 1, 12)) return error(400, "Pueden ser de 1 a 12 momentos al día.");
+      if (!entero(ventana, 1, 60)) return error(400, "El tiempo para responder va de 1 a 60 minutos.");
+      // Minutos desde la medianoche; el día del juego va de 4:00 a 4:00, así que el fin puede pasar de 24:00.
+      if (!entero(hora_inicio, 240, 1679) || !entero(hora_fin, hora_inicio + por_dia * 10, 1680)) {
+        return error(400, "El horario tiene que caber entre las 4:00 y las 4:00 del día siguiente, con espacio para todos los momentos.");
+      }
+      const cambios = { desde, hasta, por_dia, hora_inicio, hora_fin, ventana };
+      await store.guardarConfig(cambios);
+      await replanearHoy(store, { ...cfg, ...cambios }, ahora);
+      return json({ ok: true });
+    }
+
+    if (ruta === "POST momento") {
+      const body = leerJson();
+      if (!(await esAdmin(body?.jugador))) return error(403, "Solo el admin puede lanzar momentos.");
+      const abierto = (await store.momentos()).some((m) => new Date(m.inicio) <= ahora && ahora - new Date(m.inicio) < cfg.ventana * 60e3);
+      if (abierto) return error(409, "Ya hay un momento abierto.");
+      return json(await lanzarAhora(store, cfg, ahora, enviar));
     }
 
     // Recuerdo en dos pasos: "subida" entrega una URL firmada para subir el archivo directo al
