@@ -1,0 +1,1228 @@
+import { API } from "./config.js";
+import { fotosDe, ranking, puntosPosibles, enCarton, DIFICULTAD } from "./logica.js";
+
+const CADA_MS = 5000;
+const $app = document.querySelector("#app");
+const $hoja = document.querySelector("#hoja");
+const $aviso = document.querySelector("#aviso");
+
+// Si el navegador bloquea el almacenamiento, la app funciona igual pero no recuerda la sesión.
+const leer = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+const anotar = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin memoria */ } };
+
+// El enlace para compartir lleva el código después del #, así nadie tiene que escribirlo.
+// Formatos: "/#mi-cabana-123" (invitación) o "/?c=mi-cabana-123&j=<jugador>" (sesión guardada en la dirección).
+let codigoEnlace = "";
+let jugadorEnlace = "";
+try {
+  const q = new URLSearchParams(location.search);
+  codigoEnlace = q.get("c") ?? decodeURIComponent(location.hash.slice(1));
+  jugadorEnlace = q.get("j") ?? "";
+} catch { /* enlace cortado */ }
+let sesion = leer("bingo-sesion"); // { codigo, jugador: { id, nombre } }
+let estado = sesion && leer("bingo-estado");
+let sinRed = false;
+let vista = null; // función que dibuja la hoja abierta
+let subiendo = null; // texto de avance
+let pendientes = []; // fotos que no alcanzaron a subir
+let errorSubida = "";
+let pedido = 0;
+const urls = new Map();
+// Al tocar un aviso, la app se abre con ?ver=momentos (momento) o ?ver=bingo (reto o línea).
+const verAviso = new URLSearchParams(location.search).get("ver");
+let pestana = ["momentos", "bingo"].includes(verAviso) ? verAviso : (leer("bingo-pestana") ?? "bingo");
+const vieneDeAviso = new URLSearchParams(location.search).has("ver");
+if (vieneDeAviso) { // se quita "ver" para que recargar no vuelva a forzar la pestaña
+  const q = new URLSearchParams(location.search); q.delete("ver");
+  history.replaceState(null, "", location.pathname + (q.size ? `?${q}` : "") + location.hash);
+}
+let desfase = 0; // diferencia entre el reloj del teléfono y el del servidor
+const ahoraReal = () => Date.now() + desfase;
+let sincronizado = false;
+
+function h(tag, props = {}, ...hijos) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") e.style.cssText = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...hijos.flat().filter((x) => x !== null && x !== undefined && x !== false));
+  return e;
+}
+
+async function api(metodo, ruta, body, codigo = sesion?.codigo) {
+  let r;
+  try {
+    r = await fetch(`${API}/${ruta}`, {
+      method: metodo,
+      headers: { "x-codigo": encodeURIComponent(codigo ?? ""), "content-type": body instanceof Blob ? "image/jpeg" : "application/json" },
+      body: body instanceof Blob ? body : body && JSON.stringify(body),
+      signal: AbortSignal.timeout(body instanceof Blob ? 90000 : 15000),
+    });
+  } catch {
+    throw Object.assign(new Error("No hay señal. Prueba de nuevo en un rato."), { red: true });
+  }
+  const datos = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(datos.error ?? "Algo falló. Prueba de nuevo."), { status: r.status });
+  return datos;
+}
+
+let timerAviso;
+function avisar(texto) {
+  $aviso.textContent = texto;
+  // Un <dialog> modal tapa todo lo que está fuera de él, por eso el aviso se muda adentro.
+  (document.querySelector("dialog[open]") ?? document.body).append($aviso);
+  $aviso.classList.add("ver");
+  clearTimeout(timerAviso);
+  timerAviso = setTimeout(() => $aviso.classList.remove("ver"), 3500);
+}
+
+/* ---------- Datos ---------- */
+
+async function actualizar() {
+  if (!sesion) return;
+  const n = ++pedido;
+  try {
+    const nuevo = await api("GET", "estado");
+    if (n !== pedido || !sesion) return; // llegó tarde: ya hay una respuesta más nueva en camino
+    const antes = estado;
+    const cambio = sinRed || JSON.stringify(nuevo) !== JSON.stringify(antes);
+    sinRed = false;
+    estado = nuevo;
+    desfase = Date.parse(nuevo.ahora) - Date.now() || 0;
+    anotar("bingo-estado", nuevo);
+    if (!nuevo.jugadores.some((j) => j.id === sesion.jugador.id)) return salir();
+    if (antes) anunciar(antes, nuevo);
+    if (cambio) dibujar();
+    if (!sincronizado) { sincronizado = true; sincronizarAvisos(); }
+    if (await pedirUrls([...nuevo.fotos, ...(nuevo.momentoFotos ?? []), ...(nuevo.extras ?? [])].map((f) => f.id))) dibujar();
+  } catch (e) {
+    if (n !== pedido) return;
+    if (e.status === 401) return salir();
+    if (!sinRed) { sinRed = true; dibujar(); }
+  }
+}
+
+function anunciar(antes, ahora) {
+  const nuevoMomento = (ahora.momentos ?? []).find((m) => !(antes.momentos ?? []).some((x) => x.id === m.id));
+  if (nuevoMomento && ahoraReal() < finDe(nuevoMomento)) {
+    avisar("📸 ¡Momento! Saca tu foto");
+    navigator.vibrate?.(300);
+    if (!$hoja.open) cambiar("momentos");
+  }
+  const previo = new Map(ranking(antes).map((j) => [j.id, j]));
+  for (const j of ranking(ahora)) {
+    if (j.id === sesion.jugador.id) continue;
+    const a = previo.get(j.id);
+    const nuevo = [...j.hechos].find((i) => !a?.hechos.has(i));
+    if (j.bingos > (a?.bingos ?? 0)) avisar(`¡${j.nombre} hizo bingo!`);
+    else if (nuevo !== undefined) avisar(`${j.nombre} completó “${ahora.retos[nuevo].titulo}”`);
+  }
+}
+
+async function pedirUrls(ids) {
+  const faltan = ids.filter((i) => !urls.has(i));
+  if (!faltan.length) return false;
+  const r = await api("POST", "urls", { ids: faltan });
+  Object.entries(r.urls).forEach(([id, u]) => urls.set(id, u));
+  return Object.keys(r.urls).length > 0;
+}
+
+function imagen(id, alt, clase) {
+  const url = urls.get(id);
+  if (!url) return null;
+  // Las URLs duran 24 h: si vence, se olvida y la próxima actualización pide otra.
+  return h("img", { src: url, alt, class: clase, onerror: (e) => { e.target.remove(); if (urls.get(id) === url) urls.delete(id); } });
+}
+
+/**
+ * Deja la sesión en la dirección de la página. Al agregarla a la pantalla de inicio, el iPhone guarda
+ * esa dirección, y la app instalada (que no comparte datos con Safari) entra sola.
+ */
+function fijarEnlace() {
+  // Navegación real (no replaceState): Safari guarda en la pantalla de inicio la última dirección cargada.
+  if (vieneDeAviso) return; // abierta desde un aviso: no recargar
+  const destino = sesion
+    ? `/?${new URLSearchParams({ c: sesion.codigo, j: sesion.jugador.id })}`
+    : (codigoEnlace ? `/#${encodeURIComponent(codigoEnlace)}` : "/");
+  if (location.pathname + location.search + location.hash !== destino) {
+    location.replace(destino);
+    return true;
+  }
+}
+
+/** Recupera la sesión desde la dirección (la app recién instalada todavía no tiene nada guardado). */
+async function restaurar() {
+  try {
+    const e = await api("GET", "estado", undefined, codigoEnlace);
+    const jugador = e.jugadores.find((j) => j.id === jugadorEnlace);
+    if (!jugador) return;
+    sesion = { codigo: codigoEnlace, jugador };
+    estado = e;
+    anotar("bingo-sesion", sesion);
+  } catch { /* sin señal o código viejo: se muestra el formulario */ }
+}
+
+function salir() {
+  sesion = null; estado = null; vista = null; pendientes = []; errorSubida = "";
+  jugadorEnlace = "";
+  anotar("bingo-sesion", null); anotar("bingo-estado", null);
+  $hoja.close();
+  if (!fijarEnlace()) dibujar();
+}
+
+/* ---------- Pantallas ---------- */
+
+let editando = false; // modo editar el cartón (solo admin)
+let arrastrando = false; // mientras se arrastra una casilla no se redibuja, para no soltarla
+let redibujarLuego = false;
+
+function dibujar() {
+  if (arrastrando) { redibujarLuego = true; return; }
+  if (!sesion) return dibujarEntrada();
+  if (estado) dibujarJuego();
+  else $app.replaceChildren(h("p", {}, sinRed ? "No hay señal. Seguimos intentando…" : "Cargando el cartón…"));
+  if (vista) dibujarHoja();
+}
+
+function dibujarEntrada() {
+  if ($app.querySelector("form")) return;
+  const error = h("p", { class: "error", role: "alert" });
+  const boton = h("button", { class: "boton" }, "Entrar");
+  const enviar = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const codigo = codigoEnlace || f.get("codigo");
+    boton.disabled = true;
+    error.textContent = "";
+    try {
+      const { jugador } = await api("POST", "entrar", { nombre: f.get("nombre") }, codigo);
+      sesion = { codigo, jugador };
+      anotar("bingo-sesion", sesion);
+      if (fijarEnlace()) return;
+      dibujar();
+      actualizar();
+    } catch (err) {
+      error.textContent = err.message;
+      boton.disabled = false;
+      if (err.status === 401 && codigoEnlace) { // el enlace traía un código malo: dejar escribirlo
+        codigoEnlace = "";
+        campoCodigo.hidden = false;
+        campoCodigo.querySelector("input").required = true;
+      }
+    }
+  };
+  const campoCodigo = h("label", { hidden: !!codigoEnlace }, "Código de la cabaña",
+    h("input", { name: "codigo", autocomplete: "off", autocapitalize: "none", autocorrect: "off", spellcheck: "false", required: !codigoEnlace }));
+  $app.replaceChildren(h("section", { class: "entrada" },
+    h("h1", {}, "Bingo del Ombligo"),
+    h("form", { onsubmit: enviar },
+      h("label", {}, "Tu nombre", h("input", { name: "nombre", maxlength: 20, required: true, autocomplete: "given-name", autocorrect: "off" })),
+      campoCodigo, error, boton),
+    h("p", {}, "Si ya jugaste en otro teléfono, entra con el mismo nombre y sigues donde quedaste.")));
+}
+
+function dibujarJuego() {
+  const tabla = ranking(estado);
+  const yo = tabla.find((j) => j.id === sesion.jugador.id);
+  if (!yo) return;
+  const total = enCarton(estado).length;
+  const activo = momentoActivo();
+  const pendiente = activo && !fotoDe(activo, yo.id);
+  const pesta = (id, texto) => h("button", { class: "pestana", role: "tab", "aria-selected": String(pestana === id), onclick: () => cambiar(id) }, texto);
+  $app.replaceChildren(
+    h("header", { class: "cabecera" }, h("h1", {}, "Bingo del Ombligo")),
+    h("nav", { class: "pestanas", role: "tablist" }, pesta("bingo", "Cartón"),
+      pesta("momentos", pendiente ? h("span", {}, "Momentos ", h("span", { class: "punto", "aria-label": "hay un momento abierto" })) : "Momentos"),
+      pesta("resumen", "Resumen")),
+    sinRed ? h("p", { class: "sinred" }, "Sin señal: esto es lo último que alcanzó a llegar.") : "",
+    ...(pestana === "momentos" ? vistaMomentos(yo) : pestana === "resumen" ? vistaResumen(tabla) : vistaBingo(tabla, yo, total)),
+    h("footer", { class: "pie" },
+      h("button", { class: "enlace", onclick: invitar }, "Invitar a la cabaña"),
+      h("button", { class: "enlace", onclick: () => { if (!subiendo) salir(); } }, `No soy ${yo.nombre}`)));
+}
+
+function cambiar(p) {
+  if (pestana === p) return;
+  pestana = p;
+  anotar("bingo-pestana", p);
+  dibujar();
+  scrollTo(0, 0);
+}
+
+const estrellas = (r) => "★".repeat(r.dificultad ?? 1);
+
+function vistaBingo(tabla, yo, total) {
+  if (editando && soyAdmin()) return vistaEditar();
+  editando = false;
+  const lado = estado.lado ?? 4;
+  const posibles = puntosPosibles(estado) || 1;
+  return [
+    h("ol", { class: "ranking", "aria-label": "Ranking en vivo" }, tabla.map((j, i) =>
+      h("li", { class: [j.id === yo.id && "yo", i === 0 && j.total && "primero"].filter(Boolean).join(" ") },
+        h("button", { onclick: () => abrir(() => hojaJugador(j.id)), "aria-label": `${i + 1}. ${j.nombre}: ${j.puntos} puntos, ${j.total} de ${total} retos. Ver su viaje` },
+          h("span", { class: "puesto" }, String(i + 1)),
+          h("span", { class: "nombre" }, j.nombre),
+          h("span", { class: "barra" }, h("i", { style: `width:${Math.min(100, (j.puntos / posibles) * 100)}%` }),
+            j.bingos > 0 && h("span", { class: "sello" }, j.bingos > 1 ? `BINGO ×${j.bingos}` : "BINGO")),
+          h("span", { class: "total" }, String(j.puntos)))))),
+    h("p", { class: "reglas" }, `Puntos: ★ fácil 1 · ★★ media 2 · ★★★ difícil 3, más ${estado.bonus ?? 0} de bonus por cada línea completa.`),
+    h("section", { class: `carton lado-${lado}`, style: `--lado:${lado}`, "aria-label": "Tu cartón" }, enCarton(estado).map((r, i) => {
+      const fotos = fotosDe(estado, yo.id, r.id);
+      const hecha = yo.hechos.has(i);
+      if (!r.titulo) return h("button", { class: "casilla vacia", onclick: () => abrir(() => hojaReto(r.id)), "aria-label": `${i + 1}. Reto por definir` },
+        h("span", { class: "num" }, String(i + 1)), h("span", { class: "tit" }, "Por definir"));
+      return h("button", { class: `casilla${hecha ? " hecha" : ""}${yo.enLinea.has(i) ? " linea" : ""}`, onclick: () => abrir(() => hojaReto(r.id)),
+          "aria-label": `${i + 1}. ${r.titulo}. ${DIFICULTAD[r.dificultad ?? 1]}. ${hecha ? "Completado" : `${fotos.length} de ${r.fotos} fotos`}` },
+        hecha && imagen(fotos[0].id, ""),
+        h("span", { class: "num" }, String(i + 1)),
+        h("span", { class: `estrellas d${r.dificultad ?? 1}`, "aria-hidden": "true" }, estrellas(r)),
+        !hecha && r.fotos > 1 && h("span", { class: `van${fotos.length ? " algo" : ""}` }, `${fotos.length}/${r.fotos}`),
+        h("span", { class: `tit${r.titulo.length > 26 ? " largo" : ""}` }, r.titulo));
+    })),
+    soyAdmin() && h("button", { class: "boton claro editar-carton", onclick: () => { editando = true; dibujar(); scrollTo(0, 0); } }, "✏️ Editar cartón")];
+}
+
+/* ---------- Editar el cartón (admin) ---------- */
+
+function vistaEditar() {
+  const lado = estado.lado ?? 4;
+  const n = lado * lado;
+  const selector = (nombre, valor, opciones, alCambiar) => h("label", {}, nombre,
+    h("select", { onchange: (e) => alCambiar(Number(e.target.value)) },
+      opciones.map(([v, t]) => h("option", { value: v, selected: v === valor }, t))));
+  const fuera = estado.retos.slice(n);
+  return [
+    h("section", { class: "editor" },
+      h("div", { class: "editor-fila" }, h("h2", {}, "Editar cartón"),
+        h("button", { class: "listo", onclick: () => { editando = false; dibujar(); } }, "Listo")),
+      h("div", { class: "editor-ajustes formulario" },
+        selector("Tamaño", lado, [3, 4, 5, 6].map((k) => [k, `${k}×${k} · ${k * k} casillas`]), (v) => guardarCarton({ lado: v },
+          v < lado ? `Al achicar a ${v}×${v}, las ${lado * lado - v * v} últimas casillas quedan “fuera del cartón” y no cuentan puntos mientras estén afuera. ¿Seguir?` : null)),
+        selector("Bonus por línea", estado.bonus ?? 0, [...Array(11).keys()].map((k) => [k, k === 1 ? "1 punto" : `${k} puntos`]), (v) => guardarCarton({ bonus: v }))),
+      h("p", { class: "nota" }, "Mantén apretada una casilla y arrástrala sobre otra para cambiarlas de lugar. Tócala para editarla.")),
+    h("section", { class: `carton editando lado-${lado}`, style: `--lado:${lado}`, "aria-label": "Cartón en edición" },
+      estado.retos.slice(0, n).map((r, i) => fichaEditable(r, i))),
+    h("div", { class: "seccion-fila" }, h("h2", { class: "seccion" }, "Fuera del cartón"),
+      h("button", { class: "agregar", onclick: agregarReto }, "＋ Reto nuevo")),
+    fuera.length
+      ? h("section", { class: "carton editando fuera lado-4", style: "--lado:4", "aria-label": "Retos fuera del cartón" }, fuera.map((r, i) => fichaEditable(r, n + i)))
+      : h("p", { class: "nota" }, "Aquí quedan los retos que no están en el cartón. Arrastra uno sobre una casilla para cambiarlos."),
+  ];
+}
+
+function fichaEditable(r, i) {
+  const ficha = h("div", { class: `casilla${r.titulo ? "" : " vacia"}`, "data-reto": r.id, role: "button", tabindex: 0,
+      "aria-label": `${i + 1}. ${r.titulo || "Por definir"}. Tocar para editar` },
+    h("span", { class: "num" }, String(i + 1)),
+    r.titulo && h("span", { class: `estrellas d${r.dificultad ?? 1}`, "aria-hidden": "true" }, estrellas(r)),
+    h("span", { class: `tit${r.titulo.length > 26 ? " largo" : ""}` }, r.titulo || "Por definir"));
+  arrastrable(ficha, r.id);
+  return ficha;
+}
+
+/** Mantener apretado (o empezar a mover) levanta la casilla; al soltarla sobre otra, se intercambian. Un toque la edita. */
+function arrastrable(el, id) {
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); editarReto(id); } });
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const [x0, y0] = [e.clientX, e.clientY];
+    let fantasma = null, sobre = null, ancho = 0, alto = 0;
+    el.setPointerCapture(e.pointerId);
+    const mover = (x, y) => {
+      fantasma.style.transform = `translate(${x - ancho / 2}px, ${y - alto / 2}px) scale(1.08)`;
+      if (y < 70) scrollBy(0, -14); else if (y > innerHeight - 70) scrollBy(0, 14);
+      const debajo = document.elementFromPoint(x, y)?.closest("[data-reto]");
+      const nuevo = debajo && debajo !== el ? debajo : null;
+      if (nuevo !== sobre) { sobre?.classList.remove("destino"); nuevo?.classList.add("destino"); sobre = nuevo; }
+    };
+    const levantar = () => {
+      arrastrando = true;
+      ({ width: ancho, height: alto } = el.getBoundingClientRect());
+      fantasma = el.cloneNode(true);
+      fantasma.classList.add("fantasma");
+      fantasma.style.width = `${ancho}px`;
+      fantasma.style.height = `${alto}px`;
+      document.body.append(fantasma);
+      el.classList.add("levantada");
+      navigator.vibrate?.(15);
+      mover(x0, y0);
+    };
+    const timer = setTimeout(levantar, 220);
+    const alMover = (ev) => {
+      if (fantasma) return mover(ev.clientX, ev.clientY);
+      if (Math.hypot(ev.clientX - x0, ev.clientY - y0) > 8) { clearTimeout(timer); levantar(); mover(ev.clientX, ev.clientY); }
+    };
+    const fin = (ev) => {
+      clearTimeout(timer);
+      el.removeEventListener("pointermove", alMover);
+      el.removeEventListener("pointerup", fin);
+      el.removeEventListener("pointercancel", fin);
+      if (!fantasma) { if (ev.type === "pointerup") editarReto(id); return; }
+      fantasma.remove();
+      el.classList.remove("levantada");
+      sobre?.classList.remove("destino");
+      arrastrando = false;
+      if (sobre && ev.type === "pointerup") intercambiar(id, sobre.dataset.reto);
+      else if (redibujarLuego) { redibujarLuego = false; dibujar(); }
+    };
+    el.addEventListener("pointermove", alMover);
+    el.addEventListener("pointerup", fin);
+    el.addEventListener("pointercancel", fin);
+  });
+}
+
+async function intercambiar(a, b) {
+  const ids = estado.retos.map((r) => r.id);
+  const [i, j] = [ids.indexOf(a), ids.indexOf(b)];
+  if (i < 0 || j < 0) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  const porId = new Map(estado.retos.map((r) => [r.id, r]));
+  estado = { ...estado, retos: ids.map((x) => porId.get(x)) }; // se ve al tiro
+  pedido++; // descarta una actualización que venía en camino con el orden viejo
+  redibujarLuego = false;
+  dibujar();
+  try {
+    await api("POST", "carton", { jugador: sesion.jugador.id, orden: ids });
+  } catch (e) {
+    avisar(e.message);
+  }
+  await actualizar();
+}
+
+async function guardarCarton(cambios, pregunta) {
+  if (pregunta && !confirm(pregunta)) return dibujar();
+  try {
+    await api("POST", "carton", { jugador: sesion.jugador.id, ...cambios });
+    await actualizar();
+    avisar("Cartón actualizado");
+  } catch (e) {
+    avisar(e.message);
+    dibujar();
+  }
+}
+
+async function agregarReto() {
+  try {
+    const { id } = await api("POST", "agregar", { jugador: sesion.jugador.id });
+    await actualizar();
+    editarReto(id);
+  } catch (e) {
+    avisar(e.message);
+  }
+}
+
+async function invitar() {
+  const url = `${location.origin}${location.pathname}#${encodeURIComponent(sesion.codigo)}`;
+  try {
+    if (navigator.share) await navigator.share({ title: "Bingo del Ombligo", url });
+    else { await navigator.clipboard.writeText(url); avisar("Enlace copiado"); }
+  } catch (e) {
+    if (e.name !== "AbortError") prompt("Copia este enlace:", url);
+  }
+}
+
+/* ---------- Hoja de detalle ---------- */
+
+function abrir(f) {
+  vista = f;
+  dibujarHoja();
+  if (!$hoja.open) $hoja.showModal();
+  $hoja.scrollTop = 0;
+}
+function dibujarHoja() {
+  const contenido = vista();
+  if (contenido) $hoja.replaceChildren(contenido, ...($hoja.contains($aviso) ? [$aviso] : []));
+}
+$hoja.addEventListener("close", () => { vista = null; document.body.append($aviso); });
+const soyAdmin = () => !!estado?.jugadores.find((j) => j.id === sesion?.jugador.id)?.admin;
+$hoja.addEventListener("click", (e) => { if (e.target === $hoja) $hoja.close(); });
+
+const encabezado = (titulo, volver) => h("header", {},
+  h("h2", { id: "hoja-titulo" }, titulo),
+  h("button", { class: "cerrar", onclick: volver ?? (() => $hoja.close()) }, volver ? "Volver" : "Cerrar"));
+
+function miniatura(foto, pie, volver) {
+  return h("figure", {},
+    h("button", { class: "marco", "aria-label": `Ver foto: ${pie}`, onclick: () => abrir(() => hojaFoto(foto.id, pie, volver)) }, imagen(foto.id, "")),
+    h("figcaption", {}, pie));
+}
+
+function hojaFoto(id, pie, volver) {
+  return h("div", { class: "hoja" }, encabezado(pie, volver && (() => abrir(volver))), imagen(id, pie, "grande") ?? h("p", {}, "Cargando la foto…"));
+}
+
+function hojaReto(id) {
+  const reto = estado.retos.find((r) => r.id === id);
+  if (!reto) return null;
+  if (!reto.titulo) return h("div", { class: "hoja" }, encabezado(`Reto ${estado.retos.indexOf(reto) + 1}`),
+    h("p", {}, "Este reto todavía no está definido. Cuando lo esté, aquí vas a poder subir tus fotos."),
+    soyAdmin() && h("button", { class: "boton", onclick: () => editarReto(id) }, "Definir este reto"));
+  const aqui = () => hojaReto(id);
+  const mias = fotosDe(estado, sesion.jugador.id, id);
+  const faltan = reto.fotos - mias.length;
+  const enEspera = pendientes.filter((p) => p.tipo === "reto" && p.ref === id);
+  const otros = estado.jugadores.filter((j) => j.id !== sesion.jugador.id)
+    .flatMap((j) => fotosDe(estado, j.id, id).map((f) => ({ f, j })));
+  return h("div", { class: "hoja" },
+    encabezado(reto.titulo),
+    h("p", { class: "dificultad" }, `${estrellas(reto)} ${DIFICULTAD[reto.dificultad ?? 1]} · ${reto.dificultad ?? 1} ${reto.dificultad > 1 ? "puntos" : "punto"}`),
+    reto.detalle && h("p", {}, reto.detalle),
+    h("div", { class: "espacios" },
+      mias.map((f, i) => h("figure", {},
+        h("button", { class: "marco", "aria-label": "Ver foto", onclick: () => abrir(() => hojaFoto(f.id, `${reto.titulo} ${reto.fotos > 1 ? i + 1 : ""}`.trim(), aqui)) }, imagen(f.id, "")),
+        h("button", { class: "enlace", onclick: () => borrar(f.id) }, "Borrar"))),
+      [...Array(Math.max(0, faltan)).keys()].map((i) => h("div", { class: "marco vacio", "aria-hidden": "true" }, String(mias.length + i + 1)))),
+    errorSubida && h("p", { class: "error", role: "alert" }, errorSubida),
+    faltan <= 0 ? h("p", {}, h("strong", {}, "Reto completado."))
+      : subiendo ? h("button", { class: "boton", disabled: true }, subiendo)
+      : enEspera.length ? h("button", { class: "boton", onclick: () => subir() }, "Reintentar la subida")
+      : h("button", { class: "boton", onclick: () => pedirFotos({ tipo: "reto", ref: reto.id }, faltan) },
+          faltan === 1 ? (mias.length ? "Subir la última foto" : "Subir la foto") : `Subir fotos (faltan ${faltan})`),
+    otros.length > 0 && h("h3", {}, "El resto de la cabaña"),
+    otros.length > 0 && h("div", { class: "espacios" }, otros.map(({ f, j }) => miniatura(f, j.nombre, aqui))),
+    soyAdmin() && h("button", { class: "enlace", onclick: () => editarReto(id) }, "✏️ Editar este reto"));
+}
+
+/** Solo el admin. El formulario se arma una vez: si se redibujara con cada actualización, se perdería lo escrito. */
+function editarReto(id) {
+  let hecho = null;
+  abrir(() => hecho ? null : (hecho = formReto(id)));
+}
+
+function formReto(id) {
+  const reto = estado.retos.find((r) => r.id === id);
+  const volver = () => (editando ? $hoja.close() : abrir(() => hojaReto(id)));
+  const error = h("p", { class: "error", role: "alert" });
+  const eliminar = async () => {
+    if (!confirm("¿Eliminar este reto? Si está en el cartón, su casilla queda “Por definir”.")) return;
+    try {
+      await api("DELETE", `reto?id=${encodeURIComponent(id)}&jugador=${sesion.jugador.id}`);
+      $hoja.close();
+      await actualizar();
+      avisar("Reto eliminado");
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  };
+  const boton = h("button", { class: "boton" }, "Guardar");
+  const enviar = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    boton.disabled = true;
+    error.textContent = "";
+    try {
+      await api("POST", "reto", { jugador: sesion.jugador.id, id, titulo: f.get("titulo"), detalle: f.get("detalle"), fotos: Number(f.get("fotos")), dificultad: Number(f.get("dificultad")) });
+      await actualizar();
+      avisar("Reto guardado");
+      volver();
+    } catch (err) {
+      error.textContent = err.message;
+      boton.disabled = false;
+    }
+  };
+  return h("form", { class: "hoja formulario", onsubmit: enviar },
+    encabezado(`Reto ${estado.retos.indexOf(reto) + 1}`, volver),
+    h("label", {}, "Título", h("input", { name: "titulo", value: reto.titulo, maxlength: 60, required: !reto.titulo, placeholder: "Ej: Bañarse en el lago" })),
+    h("label", {}, "Qué hay que hacer", h("textarea", { name: "detalle", maxlength: 300, rows: 3, placeholder: "Opcional" }, reto.detalle)),
+    h("label", {}, "Dificultad (los puntos que da)", h("select", { name: "dificultad" },
+      [1, 2, 3].map((n) => h("option", { value: n, selected: n === (reto.dificultad ?? 1) }, `${"★".repeat(n)} ${DIFICULTAD[n]} · ${n} ${n > 1 ? "puntos" : "punto"}`)))),
+    h("label", {}, "Fotos para completarlo", h("select", { name: "fotos" },
+      [1, 2, 3, 4, 5].map((n) => h("option", { value: n, selected: n === reto.fotos }, n === 1 ? "1 foto" : `${n} fotos`)))),
+    reto.titulo && h("p", { class: "nota" }, "Si borras el título, el reto vuelve a “Por definir” (solo si nadie ha subido fotos)."),
+    error, boton,
+    h("button", { type: "button", class: "enlace peligro", onclick: eliminar }, "Eliminar este reto"));
+}
+
+function hojaJugador(id) {
+  const j = ranking(estado).find((x) => x.id === id);
+  if (!j) return null;
+  const items = eventos(id).reverse(); // su viaje, en orden
+  return h("div", { class: "hoja" },
+    encabezado(j.nombre),
+    cifras(estadisticas(j)),
+    h("h3", {}, "Su viaje"),
+    items.length ? h("div", { class: "eventos" }, diasCon(items, (x) => tarjetaEvento(x, "hoja", () => hojaJugador(id))))
+      : h("p", {}, "Todavía no sube nada."));
+}
+
+/* ---------- Fotos ---------- */
+
+/** Achica la foto antes de subirla. De paso elimina la ubicación GPS y convierte HEIC a JPEG. */
+async function achicar(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = h("canvas", { width: Math.round(img.naturalWidth * k), height: Math.round(img.naturalHeight * k) });
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.82));
+    if (!blob) throw new Error();
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// crypto.randomUUID no existe en http fuera de localhost (por ejemplo, probando por wifi).
+const uuid = () => {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  return [...b].map((x, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + x.toString(16).padStart(2, "0")).join("");
+};
+
+// Selectores fijos, fuera de lo que se redibuja: si el ranking cambia con la cámara abierta, la foto no se pierde.
+const $archivo = h("input", { type: "file", accept: "image/*", hidden: true });
+const $camara = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true }); // abre la cámara directo
+document.body.append($archivo, $camara);
+/** destino: { tipo: "reto" | "momento", ref: id } */
+function pedirFotos(destino, max, camara = false) {
+  const input = camara ? $camara : $archivo;
+  input.value = "";
+  input.multiple = max > 1;
+  input.onchange = () => elegir(destino, [...input.files].slice(0, max));
+  input.click();
+}
+
+/* ---------- Cámara propia (momentos) ---------- */
+// La cámara del sistema muestra la selfie en espejo pero la guarda sin espejo, y la foto sale "al revés".
+// Aquí lo que se ve es exactamente lo que se guarda, con cambio entre frontal y trasera.
+const $camaraVista = h("dialog", { class: "camara" });
+document.body.append($camaraVista);
+let flujo = null;
+const apagarCamara = () => { flujo?.getTracks().forEach((t) => t.stop()); flujo = null; };
+$camaraVista.addEventListener("close", apagarCamara);
+
+function abrirCamara(destino) {
+  if (!navigator.mediaDevices?.getUserMedia) return pedirFotos(destino, 1, true);
+  let frente = leer("bingo-frente") ?? true; // como BeReal, parte con la selfie
+  const video = h("video", { playsinline: true, autoplay: true, muted: true });
+  video.muted = true;
+  const foto = h("img", { alt: "Tu foto", hidden: true });
+  const visor = h("div", { class: "visor" }, video, foto);
+  const error = h("p", { class: "camara-error", hidden: true });
+  const controles = h("div", { class: "controles" });
+  let blob = null;
+
+  async function encender() {
+    apagarCamara();
+    error.hidden = true;
+    visor.classList.toggle("espejo", frente);
+    try {
+      flujo = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: frente ? "user" : "environment", width: { ideal: 1920 }, height: { ideal: 1920 } },
+      });
+      if (!$camaraVista.open) return apagarCamara();
+      video.srcObject = flujo;
+      await video.play().catch(() => {});
+      modoDisparo();
+    } catch {
+      error.hidden = false;
+      error.textContent = "No se pudo abrir la cámara aquí. Usa la del teléfono.";
+      controles.replaceChildren(
+        h("button", { class: "boton", onclick: () => { $camaraVista.close(); pedirFotos(destino, 1, true); } }, "Abrir la cámara del teléfono"),
+      );
+    }
+  }
+
+  function disparar() {
+    const w = video.videoWidth, alto = video.videoHeight;
+    if (!w || !alto) return;
+    // Mismo recorte vertical 3:4 que muestra el visor.
+    let cw = w, ch = Math.round(w * 4 / 3);
+    if (ch > alto) { ch = alto; cw = Math.round(alto * 3 / 4); }
+    const k = Math.min(1, 1600 / ch);
+    const c = h("canvas", { width: Math.round(cw * k), height: Math.round(ch * k) });
+    const ctx = c.getContext("2d");
+    if (frente) { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
+    ctx.drawImage(video, (w - cw) / 2, (alto - ch) / 2, cw, ch, 0, 0, c.width, c.height);
+    c.toBlob((b) => {
+      if (!b) return;
+      blob = b;
+      apagarCamara();
+      foto.src = URL.createObjectURL(b);
+      foto.hidden = false; video.hidden = true;
+      visor.classList.remove("espejo"); // la foto ya quedó como se vio
+      controles.replaceChildren(
+        h("button", { class: "boton secundario", onclick: otraVez }, "Otra vez"),
+        h("button", { class: "boton", onclick: usar }, "Usar esta"),
+      );
+    }, "image/jpeg", 0.85);
+  }
+
+  function modoDisparo() {
+    controles.replaceChildren(
+      h("button", { class: "girar", "aria-label": "Cambiar de cámara", onclick: () => { frente = !frente; anotar("bingo-frente", frente); encender(); } }, "⟲"),
+      h("button", { class: "obturador", "aria-label": "Sacar foto", onclick: disparar }),
+      h("span"),
+    );
+  }
+
+  function otraVez() {
+    URL.revokeObjectURL(foto.src);
+    blob = null; foto.hidden = true; video.hidden = false;
+    encender();
+  }
+
+  async function usar() {
+    if (!blob || subiendo) return;
+    const b = blob;
+    URL.revokeObjectURL(foto.src);
+    $camaraVista.close();
+    errorSubida = "";
+    subiendo = "Preparando…";
+    pendientes.push({ id: uuid(), ...destino, blob: b });
+    dibujar();
+    await subir();
+  }
+
+  $camaraVista.replaceChildren(
+    h("div", { class: "camara-cuerpo" },
+      h("header", {},
+        h("strong", {}, "📸 Momento"),
+        h("button", { class: "cerrar", "aria-label": "Cerrar", onclick: () => $camaraVista.close() }, "✕")),
+      visor, error, controles),
+  );
+  $camaraVista.showModal();
+  encender();
+}
+
+async function elegir(destino, files) {
+  if (!files.length || subiendo) return;
+  errorSubida = "";
+  subiendo = "Preparando…";
+  dibujar();
+  const malas = [];
+  for (const f of files) {
+    try { pendientes.push({ id: uuid(), ...destino, blob: await achicar(f) }); } catch { malas.push(f.name); }
+  }
+  await subir();
+  if (malas.length) { errorSubida = `No se pudo abrir ${malas.join(", ")}. Prueba con otra foto.`; dibujar(); }
+}
+
+async function subir() {
+  const jugador = sesion.jugador.id;
+  const total = pendientes.length;
+  const antes = ranking(estado).find((j) => j.id === jugador);
+  let momentoListo = false;
+  errorSubida = "";
+  while (pendientes.length) {
+    const p = pendientes[0];
+    subiendo = total > 1 ? `Subiendo ${total - pendientes.length + 1} de ${total}…` : "Subiendo…";
+    dibujar();
+    try {
+      const ruta = p.tipo === "momento" ? `mfoto?id=${p.id}&jugador=${jugador}&momento=${p.ref}` : `foto?id=${p.id}&jugador=${jugador}&reto=${p.ref}`;
+      await api("POST", ruta, p.blob);
+      urls.set(p.id, URL.createObjectURL(p.blob)); // se ve al tiro, sin descargarla de vuelta
+      if (p.tipo === "momento") momentoListo = true;
+      pendientes.shift();
+    } catch (e) {
+      errorSubida = e.message;
+      if ([400, 409, 413, 415].includes(e.status)) pendientes.shift(); // reintentar no serviría
+      break;
+    }
+  }
+  subiendo = null;
+  await actualizar();
+  if (!sesion) return;
+  const ahora = ranking(estado).find((j) => j.id === jugador);
+  if (momentoListo) avisar("¡Foto enviada!");
+  else if (ahora && antes) {
+    if (ahora.bingos > antes.bingos) avisar("¡BINGO! Completaste una línea.");
+    else if (ahora.total > antes.total) avisar("¡Reto completado!");
+  }
+  dibujar();
+}
+
+async function borrar(id, tipo = "reto") {
+  const pregunta = tipo === "momento" ? "¿Borrar tu foto de este momento? Puedes subir otra, pero quedará como atrasada."
+    : "¿Borrar esta foto? Si el reto queda incompleto, deja de contar.";
+  if (!confirm(pregunta)) return;
+  try {
+    await api("DELETE", `${tipo === "momento" ? "mfoto" : "foto"}?id=${id}&jugador=${sesion.jugador.id}`);
+    if (tipo === "momento") $hoja.close();
+    await actualizar();
+  } catch (e) {
+    avisar(e.message);
+  }
+}
+
+/* ---------- Momentos ---------- */
+
+const fmtHora = (iso) => new Date(iso).toLocaleTimeString("es-CL", { hour: "2-digit", minute: "2-digit" });
+const fmtDia = (iso) => new Date(iso).toLocaleDateString("es-CL", { weekday: "long", day: "numeric", month: "long" });
+const finDe = (m) => Date.parse(m.inicio) + (estado?.ventana ?? 3) * 60e3;
+const fotoDe = (m, jugador) => (estado.momentoFotos ?? []).find((f) => f.momento === m.id && f.jugador === jugador);
+const minutosTarde = (m, f) => Math.ceil((Date.parse(f.creada) - finDe(m)) / 60e3);
+const momentoActivo = () => (estado?.momentos ?? []).filter((m) => ahoraReal() < finDe(m)).at(-1);
+const restante = (fin) => {
+  const s = Math.max(0, Math.ceil((fin - ahoraReal()) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+function vistaMomentos(yo) {
+  const activo = momentoActivo();
+  const nodos = activo ? [tarjetaActivo(activo, yo), tarjetaAvisos()] : [tarjetaAvisos()];
+  if (errorSubida && !vista) nodos.push(h("p", { class: "error", role: "alert" }, errorSubida));
+  nodos.push(h("div", { class: "seccion-fila" }, h("h2", { class: "seccion" }, "Timeline"),
+    h("button", { class: "agregar", onclick: abrirRecuerdo }, "＋ Recuerdo")));
+  const items = [...(estado.momentos ?? []).map((m) => ({ cuando: m.inicio, m })), ...eventos()]
+    .sort((a, b) => b.cuando.localeCompare(a.cuando));
+  if (!items.length) nodos.push(h("p", { class: "nota" }, "Todavía no hay nada. Aquí van a aparecer los momentos, los retos que se cumplan y los recuerdos (fotos, videos y audios) con su hora."));
+  nodos.push(...diasCon(items, (x) => (x.m ? tarjetaMomento(x.m, yo) : tarjetaEvento(x, "timeline"))));
+  return nodos;
+}
+
+/** Inserta el título del día cada vez que cambia. */
+function diasCon(items, tarjeta) {
+  const nodos = [];
+  let dia = "";
+  for (const x of items) {
+    if (fmtDia(x.cuando) !== dia) { dia = fmtDia(x.cuando); nodos.push(h("h3", { class: "dia" }, dia)); }
+    nodos.push(tarjeta(x));
+  }
+  return nodos;
+}
+
+/**
+ * Lo que va al timeline además de los momentos: cada foto de reto (a la hora en que se subió) y cada recuerdo.
+ * Con `jugador`, solo lo suyo e incluye sus fotos de momentos. Del más nuevo al más viejo.
+ */
+function eventos(jugador) {
+  const items = [];
+  for (const r of estado.retos) {
+    for (const j of estado.jugadores) {
+      if (jugador && j.id !== jugador) continue;
+      fotosDe(estado, j.id, r.id).forEach((f, i) => items.push({ cuando: f.creada, j, reto: r, foto: f, n: i + 1 }));
+    }
+  }
+  for (const x of estado.extras ?? []) {
+    if (jugador && x.jugador !== jugador) continue;
+    const j = estado.jugadores.find((y) => y.id === x.jugador);
+    if (j) items.push({ cuando: x.creada, j, extra: x });
+  }
+  if (jugador) {
+    for (const f of estado.momentoFotos ?? []) {
+      const m = estado.momentos.find((y) => y.id === f.momento);
+      const j = estado.jugadores.find((y) => y.id === f.jugador);
+      if (f.jugador === jugador && m && j) items.push({ cuando: f.creada, j, momento: m, foto: f });
+    }
+  }
+  return items.sort((a, b) => b.cuando.localeCompare(a.cuando));
+}
+
+const ICONO = { foto: "📷", video: "🎥", audio: "🎙️" };
+
+function tarjetaEvento(x, ctx, volver) {
+  const yo = sesion.jugador.id;
+  const quien = x.j.id === yo ? "Tú" : x.j.nombre;
+  let que, cuerpo = null, borrarlo = null;
+  if (x.reto) {
+    const completo = x.n === x.reto.fotos;
+    que = completo ? `🎯 Completó “${x.reto.titulo}”` : `🎯 Foto ${x.n} de ${x.reto.fotos} para “${x.reto.titulo}”`;
+    cuerpo = h("button", { class: "marco", "aria-label": `Ver foto: ${x.reto.titulo}`,
+      onclick: () => abrir(() => hojaFoto(x.foto.id, `${x.j.nombre} · ${x.reto.titulo}`, volver)) },
+      imagen(x.foto.id, ""));
+  } else if (x.momento) {
+    // Como en el timeline: la foto de un momento se ve si ya subiste la tuya o pasó una hora.
+    const abierto = x.j.id === yo || fotoDe(x.momento, yo) || ahoraReal() - Date.parse(x.momento.inicio) > 3600e3;
+    const tarde = minutosTarde(x.momento, x.foto);
+    que = `📸 Momento de las ${fmtHora(x.momento.inicio)}${tarde > 0 ? ` (${tarde} min tarde)` : ""}`;
+    cuerpo = abierto ? h("button", { class: "marco", "aria-label": "Ver la foto", onclick: () => abrir(() => hojaFotoMomento(x.momento.id, x.foto.id)) }, imagen(x.foto.id, ""))
+      : h("div", { class: "marco oculto", "aria-label": "foto oculta" }, "🙈");
+  } else {
+    const e = x.extra;
+    que = `${ICONO[e.tipo]} ${e.tipo === "audio" ? "Audio" : e.tipo === "video" ? "Video" : "Foto"}`;
+    cuerpo = medio(e, ctx);
+    if (e.jugador === yo || soyAdmin()) borrarlo = h("button", { class: "enlace", onclick: () => borrarExtra(e) }, "Borrar");
+  }
+  return h("article", { class: `evento${x.extra ? ` ${x.extra.tipo}` : ""}` },
+    h("header", {}, h("span", {}, h("strong", {}, quien), " ", h("span", { class: "que" }, que)), h("span", { class: "hora" }, fmtHora(x.cuando))),
+    x.extra?.texto && h("p", { class: "texto" }, x.extra.texto),
+    cuerpo, borrarlo);
+}
+
+// Videos y audios se reutilizan entre redibujos: así no se cortan si llega algo nuevo mientras suenan.
+const medios = new Map();
+function medio(e, ctx) {
+  const url = urls.get(e.id);
+  if (!url) return h("div", { class: "cargando" }, "Cargando…");
+  if (e.tipo === "foto") {
+    return h("button", { class: "marco ancho", "aria-label": "Ver foto", onclick: () => abrir(() => hojaFoto(e.id, e.texto || "Recuerdo")) }, imagen(e.id, ""));
+  }
+  const clave = `${ctx}:${e.id}`;
+  const ya = medios.get(clave);
+  if (ya?.dataset.url === url) return ya;
+  const el = e.tipo === "video"
+    ? h("video", { src: url, controls: true, playsinline: true, preload: "metadata", class: "clip", "data-url": url })
+    : h("audio", { src: url, controls: true, preload: "metadata", "data-url": url });
+  el.addEventListener("error", () => { if (urls.get(e.id) === url) urls.delete(e.id); medios.delete(clave); });
+  medios.set(clave, el);
+  return el;
+}
+
+async function borrarExtra(e) {
+  if (!confirm(`¿Borrar ${e.tipo === "audio" ? "este audio" : e.tipo === "video" ? "este video" : "esta foto"} del timeline?`)) return;
+  try {
+    await api("DELETE", `extra?id=${e.id}&jugador=${sesion.jugador.id}`);
+    await actualizar();
+    if (vista) dibujarHoja();
+  } catch (err) {
+    avisar(err.message);
+  }
+}
+
+function botonMomento(m, texto) {
+  if (subiendo) return h("button", { class: "boton", disabled: true }, subiendo);
+  if (pendientes.some((p) => p.tipo === "momento" && p.ref === m.id)) return h("button", { class: "boton", onclick: () => subir() }, "Reintentar la subida");
+  return h("button", { class: "boton", onclick: () => abrirCamara({ tipo: "momento", ref: m.id }) }, texto);
+}
+
+function tarjetaActivo(m, yo) {
+  return h("section", { class: "activo" },
+    h("p", { class: "activo-titulo" }, "📸 ¡Momento!"),
+    fotoDe(m, yo.id) ? h("p", {}, "Listo, tu foto ya está. Mira la del resto aquí abajo.")
+      : [h("p", { class: "cuenta" }, "Quedan ", h("strong", { "data-hasta": finDe(m) }, restante(finDe(m)))), botonMomento(m, "Sacar foto")]);
+}
+
+function tarjetaMomento(m, yo) {
+  const mia = fotoDe(m, yo.id);
+  // Como en BeReal: ves las fotos del resto cuando subes la tuya, o una hora después.
+  const abierto = mia || ahoraReal() - Date.parse(m.inicio) > 3600e3;
+  const enCurso = ahoraReal() < finDe(m);
+  const cuantas = estado.jugadores.filter((j) => fotoDe(m, j.id)).length;
+  return h("article", { class: "momento" },
+    h("header", {}, h("span", { class: "hora" }, fmtHora(m.inicio)), h("span", { class: "cuantas" }, `${cuantas} de ${estado.jugadores.length}`)),
+    h("div", { class: "tira" }, estado.jugadores.map((j) => {
+      const f = fotoDe(m, j.id);
+      const pie = j.id === yo.id ? "Tú" : j.nombre;
+      if (!f) return h("figure", {}, h("div", { class: "marco vacio", "aria-label": "sin foto" }, "—"), h("figcaption", {}, pie));
+      if (!abierto) return h("figure", {}, h("div", { class: "marco oculto", "aria-label": "foto oculta" }, "🙈"), h("figcaption", {}, pie));
+      const tarde = minutosTarde(m, f);
+      return h("figure", {},
+        h("button", { class: "marco", "aria-label": `Ver la foto de ${pie}`, onclick: () => abrir(() => hojaFotoMomento(m.id, f.id)) }, imagen(f.id, "")),
+        h("figcaption", {}, pie, tarde > 0 && h("small", {}, `${tarde} min tarde`)));
+    })),
+    !mia && !abierto && h("p", { class: "nota" }, "Sube la tuya para ver las del resto."),
+    !mia && !enCurso && botonMomento(m, "Subir la mía (atrasada)"));
+}
+
+function hojaFotoMomento(momentoId, fotoId) {
+  const m = estado.momentos.find((x) => x.id === momentoId);
+  const f = (estado.momentoFotos ?? []).find((x) => x.id === fotoId);
+  if (!m || !f) { $hoja.close(); return null; }
+  const j = estado.jugadores.find((x) => x.id === f.jugador);
+  return h("div", { class: "hoja" },
+    encabezado(`${j?.nombre ?? ""} · ${fmtHora(m.inicio)}`),
+    imagen(f.id, "", "grande") ?? h("p", {}, "Cargando la foto…"),
+    f.jugador === sesion.jugador.id && h("button", { class: "enlace", onclick: () => borrar(f.id, "momento") }, "Borrar mi foto"));
+}
+
+/* ---------- Resumen ---------- */
+
+const horaChile = (iso) => Number(new Intl.DateTimeFormat("es-CL", { hour: "numeric", hourCycle: "h23", timeZone: "America/Santiago" }).format(new Date(iso)));
+
+function estadisticas(j) {
+  const mias = (estado.momentoFotos ?? []).filter((f) => f.jugador === j.id);
+  const aTiempo = mias.filter((f) => {
+    const m = estado.momentos.find((x) => x.id === f.momento);
+    return m && minutosTarde(m, f) <= 0;
+  }).length;
+  const extras = (estado.extras ?? []).filter((x) => x.jugador === j.id);
+  const cuantos = (t) => extras.filter((x) => x.tipo === t).length;
+  const fotosReto = estado.fotos.filter((f) => f.jugador === j.id);
+  const actividad = [...fotosReto, ...mias, ...extras].map((x) => x.creada);
+  return {
+    j, puntos: j.puntos, retos: j.total, bingos: j.bingos,
+    momentos: mias.length, aTiempo, totalMomentos: (estado.momentos ?? []).length,
+    fotos: fotosReto.length + mias.length + cuantos("foto"), videos: cuantos("video"), audios: cuantos("audio"),
+    noche: actividad.filter((c) => horaChile(c) < 5).length,
+  };
+}
+
+const cifras = (e) => h("dl", { class: "cifras" },
+  [["Puntos", e.puntos], ["Retos", `${e.retos}/${estado.retos.length}`], ["Líneas", e.bingos],
+   ["Momentos", e.totalMomentos ? `${e.momentos}/${e.totalMomentos}` : "—"], ["A tiempo", e.aTiempo],
+   ["Fotos", e.fotos], ["Videos", e.videos], ["Audios", e.audios], ["De noche", e.noche]]
+    .map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, String(v)))));
+
+function vistaResumen(tabla) {
+  const todas = tabla.map(estadisticas);
+  return [
+    h("h2", { class: "seccion primera" }, "Cada uno"),
+    ...todas.map((e) => h("button", { class: "persona", onclick: () => abrir(() => hojaJugador(e.j.id)), "aria-label": `Ver el resumen de ${e.j.nombre}` },
+      h("span", { class: "persona-nombre" }, e.j.nombre, h("span", { class: "ver" }, "Ver su viaje →")), cifras(e))),
+  ];
+}
+
+/* ---------- Recuerdos: foto, video o audio para el timeline ---------- */
+
+const MAX_EXTRA = 50 * 1024 * 1024; // límite del almacenamiento (plan gratis)
+const tipoBase = (t) => String(t ?? "").split(";")[0].trim().toLowerCase();
+const $recuerdo = h("dialog", { class: "recuerdo", "aria-labelledby": "recuerdo-titulo" });
+const $extra = h("input", { type: "file", hidden: true });
+document.body.append($recuerdo, $extra);
+let alCerrarRecuerdo = [];
+$recuerdo.addEventListener("close", () => { alCerrarRecuerdo.forEach((f) => f()); alCerrarRecuerdo = []; document.body.append($aviso); });
+$recuerdo.addEventListener("click", (e) => { if (e.target === $recuerdo) $recuerdo.close(); });
+
+/** Sube directo al almacenamiento con avance (fetch no informa el avance de una subida). */
+function subirArchivo(url, blob, tipo, alAvanzar) {
+  return new Promise((ok, mal) => {
+    const x = new XMLHttpRequest();
+    alCerrarRecuerdo.push(() => x.abort());
+    x.open("PUT", url.startsWith("/") ? location.origin + url : url);
+    x.setRequestHeader("content-type", tipo);
+    x.setRequestHeader("x-upsert", "true");
+    x.upload.onprogress = (e) => e.lengthComputable && alAvanzar(e.loaded / e.total);
+    x.onload = () => (x.status < 300 ? ok()
+      : mal(new Error(x.status === 413 || /exceeded|too large/i.test(x.responseText) ? "El archivo pesa demasiado (máximo 50 MB)." : "No se pudo subir el archivo. Prueba de nuevo.")));
+    x.onerror = x.ontimeout = () => mal(new Error("No hay señal. Prueba de nuevo en un rato."));
+    x.onabort = () => mal(Object.assign(new Error("Cancelado"), { name: "AbortError" }));
+    x.timeout = 15 * 60e3;
+    x.send(blob);
+  });
+}
+
+function abrirRecuerdo() {
+  const cuerpo = h("div", { class: "hoja" });
+  const pintar = (...hijos) => cuerpo.replaceChildren(
+    h("header", {}, h("h2", { id: "recuerdo-titulo" }, "Nuevo recuerdo"), h("button", { class: "cerrar", onclick: () => $recuerdo.close() }, "Cerrar")),
+    ...hijos, ...($recuerdo.contains($aviso) ? [$aviso] : []));
+
+  function elegirTipo() {
+    pintar(
+      h("p", { class: "nota" }, "Va al timeline con tu nombre y la hora en que lo subes."),
+      h("div", { class: "tipos" },
+        h("button", { onclick: () => pedirArchivo("image/*", "foto") }, h("span", { class: "icono" }, "📷"), "Foto"),
+        h("button", { onclick: () => pedirArchivo("video/*", "video") }, h("span", { class: "icono" }, "🎥"), "Video"),
+        h("button", { onclick: grabar }, h("span", { class: "icono" }, "🎙️"), "Audio")),
+      h("p", { class: "nota" }, "Videos de hasta 50 MB: más o menos 1 minuto grabado normal."));
+  }
+
+  function pedirArchivo(accept, tipo) {
+    $extra.accept = accept;
+    $extra.value = "";
+    $extra.onchange = async () => {
+      const f = $extra.files[0];
+      if (!f) return;
+      if (tipo === "foto") {
+        try { return listo({ tipo, blob: await achicar(f), mime: "image/jpeg" }); } catch { return avisar("No se pudo abrir esa foto."); }
+      }
+      const mime = tipoBase(f.type) || (/\.mov$/i.test(f.name) ? "video/quicktime" : /\.m4a$/i.test(f.name) ? "audio/mp4" : "");
+      if (!mime.startsWith(`${tipo}/`)) return avisar("Ese archivo no sirve. Elige otro.");
+      if (f.size > MAX_EXTRA) return avisar(`Pesa ${Math.round(f.size / 1e6)} MB y el máximo es 50. Prueba con uno más corto.`);
+      listo({ tipo, blob: f, mime });
+    };
+    $extra.click();
+  }
+
+  async function grabar() {
+    if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return pedirArchivo("audio/*", "audio");
+    let flujoAudio;
+    try {
+      flujoAudio = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      return pintar(h("p", { class: "error" }, "No se pudo usar el micrófono. Revisa que el navegador tenga permiso."),
+        h("button", { class: "boton", onclick: elegirTipo }, "Volver"));
+    }
+    if (!$recuerdo.open) return flujoAudio.getTracks().forEach((t) => t.stop());
+    // iPhone graba en mp4 y Android en webm; se usa el primero que el teléfono sepa hacer.
+    const pedido = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg"].find((t) => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(flujoAudio, pedido ? { mimeType: pedido } : undefined);
+    const partes = [];
+    const inicio = Date.now();
+    const reloj = h("strong", { class: "reloj" }, "0:00");
+    const timer = setInterval(() => {
+      const seg = Math.floor((Date.now() - inicio) / 1000);
+      reloj.textContent = `${Math.floor(seg / 60)}:${String(seg % 60).padStart(2, "0")}`;
+      if (seg >= 180) rec.stop();
+    }, 250);
+    const detener = () => { if (rec.state !== "inactive") rec.stop(); };
+    alCerrarRecuerdo.push(detener);
+    rec.ondataavailable = (e) => { if (e.data.size) partes.push(e.data); };
+    rec.onstop = () => {
+      clearInterval(timer);
+      flujoAudio.getTracks().forEach((t) => t.stop());
+      if (!$recuerdo.open) return;
+      const mime = tipoBase(rec.mimeType || pedido) || "audio/mp4";
+      listo({ tipo: "audio", blob: new Blob(partes, { type: mime }), mime });
+    };
+    rec.start(1000);
+    pintar(
+      h("p", { class: "grabando" }, h("span", { class: "punto" }), " Grabando ", reloj),
+      h("button", { class: "boton", onclick: detener }, "Terminar"),
+      h("p", { class: "nota" }, "Hasta 3 minutos."));
+  }
+
+  function listo(m) {
+    const id = uuid(); // el mismo en los reintentos: si el archivo ya llegó, se reemplaza
+    const url = URL.createObjectURL(m.blob);
+    const vistaPrevia = m.tipo === "foto" ? h("img", { src: url, class: "grande", alt: "Tu foto" })
+      : m.tipo === "video" ? h("video", { src: url, class: "grande", controls: true, playsinline: true })
+      : h("audio", { src: url, controls: true });
+    const texto = h("textarea", { maxlength: 200, rows: 2, placeholder: "Cuenta qué pasó (opcional)" });
+    const boton = h("button", { class: "boton", onclick: enviar }, "Subir al timeline");
+    const error = h("p", { class: "error", role: "alert" });
+    const otro = h("button", { class: "enlace", onclick: () => { URL.revokeObjectURL(url); elegirTipo(); } }, "Elegir otro");
+    async function enviar() {
+      boton.disabled = true; otro.hidden = true;
+      error.textContent = "";
+      try {
+        const { url: destino } = await api("POST", "subida", { id, jugador: sesion.jugador.id, mime: m.mime });
+        boton.textContent = "Subiendo…";
+        await subirArchivo(destino, m.blob, m.mime, (p) => { boton.textContent = `Subiendo ${Math.round(p * 100)}%`; });
+        boton.textContent = "Publicando…";
+        await api("POST", "extra", { id, jugador: sesion.jugador.id, mime: m.mime, texto: texto.value });
+        urls.set(id, url); // se ve al tiro, sin descargarlo de vuelta
+        $recuerdo.close();
+        cambiar("momentos");
+        avisar("¡Recuerdo en el timeline!");
+        await actualizar();
+      } catch (e) {
+        if (e.name === "AbortError") return;
+        error.textContent = e.message;
+        boton.disabled = false; otro.hidden = false;
+        boton.textContent = "Reintentar";
+      }
+    }
+    pintar(vistaPrevia, h("label", { class: "campo" }, "Texto", texto), error, boton, otro);
+  }
+
+  $recuerdo.replaceChildren(cuerpo);
+  elegirTipo();
+  $recuerdo.showModal();
+}
+
+/* ---------- Avisos push ---------- */
+
+const esAndroid = /Android/i.test(navigator.userAgent);
+const esIOS = !esAndroid && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+// Navegador interno de WhatsApp, Instagram, Facebook, etc.: ahí no llegan los avisos.
+const enOtraApp = esAndroid && /; wv\)|FBAN|FBAV|Instagram|Line\//.test(navigator.userAgent);
+const instalada = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const base64url = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(s.length / 4) * 4, "=")), (c) => c.charCodeAt(0));
+
+function estadoAvisos() {
+  // En iPhone los avisos solo llegan a la app agregada a la pantalla de inicio.
+  if (esIOS && !instalada) return "instalar";
+  if (enOtraApp) return "chrome";
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return "no";
+  if (Notification.permission === "denied") return "bloqueado";
+  if (Notification.permission === "granted" && leer("bingo-avisos") === sesion.jugador.id) return "ok";
+  return "pedir";
+}
+
+function tarjetaAvisos() {
+  switch (estadoAvisos()) {
+    case "ok": return h("div", {},
+      h("p", { class: "avisos-ok" }, "🔔 Avisos activados en este teléfono."),
+      esAndroid && !instalada && consejoAndroid());
+    case "instalar": return h("section", { class: "avisos" },
+      h("h3", {}, "Para que te lleguen los avisos"),
+      h("ol", {},
+        h("li", {}, "Abre esta página en Safari."),
+        h("li", {}, "Toca Compartir y después “Agregar a pantalla de inicio”."),
+        h("li", {}, "Abre la app desde el ícono nuevo: entra sola con tu nombre."),
+        h("li", {}, "Ahí, en Momentos, toca “Activar avisos”.")),
+      h("p", { class: "nota" }, "En iPhone los avisos solo llegan a la app instalada, no a una pestaña del navegador."));
+    case "chrome": return h("section", { class: "avisos" },
+      h("h3", {}, "Ábrela en Chrome"),
+      h("p", {}, "Estás dentro de otra app (WhatsApp, Instagram…) y ahí no llegan los avisos."),
+      h("ol", {},
+        h("li", {}, "Toca ⋮ (arriba a la derecha) y elige “Abrir en Chrome”."),
+        h("li", {}, "En Chrome, entra a Momentos y toca “Activar avisos”.")));
+    case "bloqueado": return esAndroid
+      ? h("section", { class: "avisos" },
+        h("h3", {}, "Los avisos están bloqueados"),
+        h("ol", {},
+          h("li", {}, "En Chrome, toca el ícono a la izquierda de la dirección → Permisos → Notificaciones → Permitir."),
+          h("li", {}, "O en Ajustes del teléfono → Apps → Chrome → Notificaciones, actívalas."),
+          h("li", {}, "Vuelve a abrir la app.")),
+        h("p", { class: "nota" }, "Si tienes ahorro de batería fuerte, sácale la restricción a Chrome para que lleguen a tiempo."))
+      : h("section", { class: "avisos" },
+        h("p", {}, "Los avisos están bloqueados para esta página. Actívalos en los ajustes de notificaciones del teléfono y vuelve a abrir la app."));
+    case "no": return h("section", { class: "avisos" },
+      h("p", {}, "Este navegador no puede recibir avisos. En Android usa Chrome; en iPhone, agrégala a la pantalla de inicio desde Safari."));
+    default: return h("section", { class: "avisos" },
+      h("p", {}, "Activa los avisos para enterarte al tiro cuando llegue un momento."),
+      h("button", { class: "boton", onclick: activarAvisos }, "Activar avisos"),
+      esAndroid && h("p", { class: "nota" }, "Cuando Chrome pregunte, toca “Permitir”."),
+      esAndroid && !instalada && consejoAndroid());
+  }
+}
+
+/** En Android los avisos llegan igual en Chrome; instalarla solo deja un ícono que entra directo. */
+function consejoAndroid() {
+  return h("details", { class: "consejo" },
+    h("summary", {}, "Dejarla como app en tu teléfono"),
+    h("ol", {},
+      h("li", {}, "En Chrome toca ⋮ (arriba a la derecha)."),
+      h("li", {}, "Elige “Agregar a la pantalla principal” o “Instalar app”."),
+      h("li", {}, "Ábrela desde el ícono “Ombligo”: entra sola con tu nombre.")));
+}
+
+let registroSW = null; // se guarda al cargar: en el toque no puede haber esperas antes de suscribirse
+
+async function suscribir(reg) {
+  const sub = (await reg.pushManager.getSubscription())
+    ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64url(estado.vapid) }));
+  await api("POST", "suscribir", { jugador: sesion.jugador.id, sub: sub.toJSON() });
+  anotar("bingo-avisos", sesion.jugador.id);
+}
+
+async function activarAvisos() {
+  try {
+    // Safari solo acepta la suscripción si ocurre justo después del toque: subscribe() va primero
+    // y es el que muestra la pregunta de permiso (sin requestPermission ni esperas antes).
+    const reg = registroSW ?? (await navigator.serviceWorker.ready);
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64url(estado.vapid) });
+    await api("POST", "suscribir", { jugador: sesion.jugador.id, sub: sub.toJSON() });
+    anotar("bingo-avisos", sesion.jugador.id);
+    avisar("Listo, te van a llegar los avisos.");
+  } catch (e) {
+    // El detalle técnico ayuda a saber si el problema es del teléfono o del servidor.
+    avisar(e.status ? e.message : `No se pudieron activar los avisos en este teléfono (${e.name}: ${e.message}).`);
+  }
+  dibujar();
+}
+
+/** Si ya dio permiso, vuelve a registrar el teléfono (por si cambió de nombre o el servidor lo dio de baja). */
+function sincronizarAvisos() {
+  if (estado?.vapid && "Notification" in window && Notification.permission === "granted" && "serviceWorker" in navigator) {
+    navigator.serviceWorker.ready.then(suscribir).then(() => dibujar(), () => {});
+  }
+}
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").then((r) => { registroSW = r; }, () => {});
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data === "momentos" || e.data === "bingo") { cambiar(e.data); actualizar(); }
+  });
+}
+
+// Cuenta regresiva del momento abierto, sin redibujar todo cada segundo.
+setInterval(() => {
+  for (const el of document.querySelectorAll("[data-hasta]")) {
+    const fin = Number(el.dataset.hasta);
+    if (ahoraReal() >= fin) return dibujar();
+    el.textContent = restante(fin);
+  }
+}, 1000);
+
+if (!sesion && codigoEnlace && jugadorEnlace) {
+  $app.replaceChildren(h("p", {}, "Entrando…"));
+  await restaurar();
+}
+if (!fijarEnlace()) {
+  dibujar();
+  actualizar();
+}
+setInterval(() => { if (!document.hidden && !subiendo) actualizar(); }, CADA_MS);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) actualizar(); });

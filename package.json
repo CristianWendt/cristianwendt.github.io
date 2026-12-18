@@ -1,0 +1,1 @@
+{"name":"bingo-con-los-panas","private":true,"type":"module","scripts":{"dev":"node dev/server.mjs","test":"node --test test/*.test.mjs"},"dependencies":{"web-push":"^3.6.7"}}

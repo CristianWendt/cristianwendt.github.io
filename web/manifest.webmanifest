@@ -1,0 +1,26 @@
+{
+  "name": "Bingo del Ombligo",
+  "short_name": "Ombligo",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffc928",
+  "theme_color": "#ffc928",
+  "icons": [
+    {
+      "src": "/icono-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icono-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/icono-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
