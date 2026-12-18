@@ -17,6 +17,8 @@ const lineasDos = (lado) => [...lineas(lado), ...lineas(lado).map((l) => l.map((
 export const fotosDe = (estado, jugador, reto) =>
 estado.fotos.filter((f) => f.jugador === jugador && f.reto === reto).sort((a, b) => a.creada.localeCompare(b.creada));
 
+export const pide = (r) => Math.max(1, r.fotos ?? 1);
+
 export const DIFICULTAD = { 1: "Fácil", 2: "Media", 3: "Difícil" };
 const valor = (r) => r.dificultad ?? 1;
 
@@ -33,10 +35,10 @@ let puntosRetos = 0;
 let ultimo = "";
 carton.forEach((r, i) => {
 const fotos = fotosDe(estado, j.id, r.id);
-if (fotos.length < r.fotos) return;
+if (fotos.length < pide(r)) return;
 hechos.add(i);
 puntosRetos += valor(r);
-const cuando = fotos[r.fotos - 1].creada;
+const cuando = fotos[pide(r) - 1].creada;
 if (cuando > ultimo) ultimo = cuando;
 });
 const completas = todas.filter((l) => l.every((i) => hechos.has(i)));
