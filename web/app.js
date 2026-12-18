@@ -307,7 +307,7 @@ const cuantasDe = (r, n = pide(r)) => `${n} ${QUE[medioDe(r)]?.[n === 1 ? 0 : 1]
 /** Video chico para la casilla: muestra el primer cuadro, sin sonido ni controles. */
 function miniVideo(id) {
 const url = urls.get(id);
-return url ? h("video", { src: `${url}#t=0.1`, muted: true, playsinline: true, preload: "metadata", "aria-hidden": "true" }) : null;
+if (!url) return null; const minis = (miniVideo.c ??= new Map()); const ya = minis.get(id); if (ya?.dataset.url === url) return ya; const el = h("video", { src: `${url}#t=0.1`, muted: true, playsinline: true, preload: "metadata", "aria-hidden": "true", "data-url": url }); minis.set(id, el); return el; // se reutiliza: así no se vuelve a cargar con cada actualización
 }
 
 /** Lo que subió alguien a un reto: foto (se abre en grande), video (se reproduce ahí mismo) o una marca. */
